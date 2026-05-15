@@ -6,6 +6,7 @@ import chalk from 'chalk';
 import { fileURLToPath } from 'url';
 import { dirname, resolve, sep } from 'path';
 import { ClaudeExecutor } from './agents/agent-executor.js';
+import { rateLimitHold } from './utils/rate-limit-hold.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -64,6 +65,8 @@ program
   .argument('<target>', 'Path to target codebase or git URL')
   .option('-c, --config <path>', 'Path to config file', '.sandyaa/config.yaml')
   .option('--fresh', 'Start fresh analysis, ignore existing checkpoint')
+  .option('--api-wait', 'On rate-limit, pause and poll the API instead of failing (Ctrl-C to stop)')
+  .option('--api-wait-interval <seconds>', 'Polling interval for --api-wait (default 300)', (v) => parseInt(v, 10))
   .action(async (target: string, options) => {
     try {
       printBanner(target);
@@ -80,6 +83,51 @@ program
 
       const config = await loadConfig(options.config);
       config.target.path = target;
+
+      // ----- Rate-limit hold (--api-wait) configuration -----
+      // CLI flag overrides config; otherwise use whatever loadConfig produced.
+      const apiWaitCfg = config.provider?.api_wait || { enabled: false };
+      const holdEnabled = !!(options.apiWait || apiWaitCfg.enabled);
+      const holdInterval =
+        (typeof options.apiWaitInterval === 'number' && options.apiWaitInterval > 0)
+          ? options.apiWaitInterval
+          : (apiWaitCfg.poll_interval_seconds ?? 300);
+      rateLimitHold.configure({
+        enabled: holdEnabled,
+        pollIntervalSeconds: holdInterval,
+        maxWaitMinutes: apiWaitCfg.max_wait_minutes ?? 'unlimited',
+      });
+      // Persist back into config so executors/orchestrator see the merged values.
+      if (!config.provider) {
+        config.provider = { primary: 'auto', fallback: 'gemini', autoSwitch: true };
+      }
+      config.provider.api_wait = {
+        enabled: holdEnabled,
+        poll_interval_seconds: holdInterval,
+        max_wait_minutes: apiWaitCfg.max_wait_minutes ?? 'unlimited',
+      };
+      if (holdEnabled) {
+        console.log(
+          chalk.yellow(
+            `\n[API-WAIT] Enabled — on rate-limit, will pause ${holdInterval}s between resume attempts. Ctrl-C to stop.\n`,
+          ),
+        );
+      }
+
+      // Manual stop: SIGINT requests a graceful shutdown of any active hold.
+      let sigintCount = 0;
+      process.on('SIGINT', () => {
+        sigintCount++;
+        if (sigintCount === 1) {
+          console.log(chalk.yellow('\n[STOP] Manual stop requested — finishing current step and saving checkpoint...'));
+          rateLimitHold.requestStop();
+          // Force exit if a second Ctrl-C arrives or if not in a hold.
+          setTimeout(() => process.exit(130), 30_000).unref();
+        } else {
+          console.log(chalk.red('\n[STOP] Force exit.'));
+          process.exit(130);
+        }
+      });
 
       // Prevent scanning Sandyaa's own directory
       const sandyaaDir = resolve(__dirname, '..');

@@ -38,6 +38,14 @@ export interface Config {
       claude?: 'haiku' | 'sonnet' | 'opus';
       gemini?: 'flash' | 'pro' | 'ultra';
     };
+    // When enabled, on rate-limit (after fallback also fails), pause and
+    // poll every `poll_interval_seconds` until the API is available again.
+    // Only a manual SIGINT stops the run.
+    api_wait?: {
+      enabled: boolean;
+      poll_interval_seconds?: number;       // default 300 (5 min)
+      max_wait_minutes?: number | 'unlimited'; // default 'unlimited'
+    };
   };
   analysis: {
     depth: string;

@@ -33,6 +33,11 @@ const DEFAULT_CONFIG: Config = {
     models: {
       claude: 'sonnet',
       gemini: 'pro'
+    },
+    api_wait: {
+      enabled: false,
+      poll_interval_seconds: 300,
+      max_wait_minutes: 'unlimited'
     }
   },
   analysis: {

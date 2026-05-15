@@ -10,6 +10,7 @@
 import { ClaudeExecutor, AgentTask as ClaudeTask, AgentResult as ClaudeResult } from './agent-executor.js';
 import { GeminiExecutor, AgentTask as GeminiTask, AgentResult as GeminiResult } from './gemini-executor.js';
 import { IntelligentProviderSelector, TaskCharacteristics } from '../utils/intelligent-provider-selector.js';
+import { rateLimitHold } from '../utils/rate-limit-hold.js';
 import chalk from 'chalk';
 
 export type Provider = 'claude' | 'gemini';
@@ -137,23 +138,77 @@ export class ModelExecutor {
       console.log(chalk.yellow(`\n⚠️  [RATE LIMIT] ${this.currentProvider.toUpperCase()} rate limit reached!`));
 
       // Try fallback provider if auto-switch enabled
+      let fallbackResult: AgentResult | null = null;
       if (this.config.autoSwitch && this.config.fallback !== 'none') {
         console.log(chalk.green(`\n🔄 [AUTO-SWITCHING] Switching to ${this.config.fallback.toUpperCase()}...`));
 
-        const fallbackResult = await this.executeWithProvider(this.config.fallback as Provider, task);
+        fallbackResult = await this.executeWithProvider(this.config.fallback as Provider, task);
 
         if (fallbackResult.success) {
           // Update current provider to fallback
           this.currentProvider = this.config.fallback as Provider;
           console.log(chalk.green(`✅ [PROVIDER SWITCHED] Now using ${this.currentProvider.toUpperCase()}\n`));
-        } else {
-          console.log(chalk.red(`❌ [FALLBACK FAILED] ${this.config.fallback.toUpperCase()} also failed\n`));
+          return fallbackResult;
         }
 
-        return fallbackResult;
+        // Fallback also failed. If it wasn't rate-limited, surface that error.
+        if (!this.isRateLimitError(fallbackResult.error)) {
+          console.log(chalk.red(`❌ [FALLBACK FAILED] ${this.config.fallback.toUpperCase()} also failed\n`));
+          return fallbackResult;
+        }
+        console.log(chalk.red(`❌ [FALLBACK FAILED] ${this.config.fallback.toUpperCase()} also rate-limited\n`));
       } else {
         console.log(chalk.yellow(`   Auto-switch disabled or no fallback configured\n`));
       }
+
+      // ----- API-WAIT: hold and poll until either provider clears -----
+      if (rateLimitHold.isEnabled()) {
+        const holdStart = Date.now();
+        while (!rateLimitHold.isStopRequested()) {
+          if (rateLimitHold.hasExceededMaxWait(Date.now() - holdStart)) {
+            console.log(chalk.red(`[API-WAIT] Max wait exceeded — giving up.`));
+            break;
+          }
+
+          const completed = await rateLimitHold.waitOneCycle(
+            selectedProvider,
+            Date.now() - holdStart,
+          );
+          if (!completed || rateLimitHold.isStopRequested()) break;
+
+          // Probe primary provider with the actual task (no extra cost vs separate ping).
+          console.log(chalk.cyan(`[API-WAIT] Probing ${selectedProvider.toUpperCase()}...`));
+          const retryPrimary = await this.executeWithProvider(selectedProvider, task, selectedModel);
+          if (retryPrimary.success) {
+            console.log(chalk.green(`✅ [API-WAIT] ${selectedProvider.toUpperCase()} recovered — resuming.\n`));
+            return retryPrimary;
+          }
+          if (!this.isRateLimitError(retryPrimary.error)) {
+            // Non-rate-limit failure — don't loop forever on a real error.
+            return retryPrimary;
+          }
+
+          // Try fallback if configured
+          if (this.config.autoSwitch && this.config.fallback !== 'none') {
+            console.log(chalk.cyan(`[API-WAIT] Probing ${this.config.fallback.toUpperCase()}...`));
+            const retryFallback = await this.executeWithProvider(this.config.fallback as Provider, task);
+            if (retryFallback.success) {
+              this.currentProvider = this.config.fallback as Provider;
+              console.log(chalk.green(`✅ [API-WAIT] ${this.currentProvider.toUpperCase()} recovered — resuming.\n`));
+              return retryFallback;
+            }
+            if (!this.isRateLimitError(retryFallback.error)) {
+              return retryFallback;
+            }
+            fallbackResult = retryFallback;
+          }
+          // Still rate-limited — loop and wait again.
+        }
+        // Loop exited (stop requested or max wait) — return last known failure.
+        return fallbackResult || result;
+      }
+
+      return fallbackResult || result;
     }
 
     return result;
